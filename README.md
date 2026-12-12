@@ -14,6 +14,10 @@ A terminal UI that scans your Kubernetes cluster for service ports, lets you
 uncheck the ones you don't want, and forwards the rest at once. Tunnels
 survive pod restarts: when a pod goes away, freya reconnects to a new one.
 
+# Demo
+
+<img width="1920" height="1200" alt="image" src="https://github.com/user-attachments/assets/1966f9ae-d279-4916-92db-84158ac68ed7" />
+
 ## Install
 
 ```sh
