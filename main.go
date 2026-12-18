@@ -55,6 +55,7 @@ func main() {
 	f.StringVar(&opts.Context, "context", "", "kubeconfig context to use (skips the context picker)")
 	f.StringSliceVarP(&opts.Namespaces, "namespace", "n", nil, "namespace(s) to scan, repeatable or comma-separated (skips the namespace picker)")
 	f.BoolVarP(&opts.AllNamespaces, "all-namespaces", "A", false, "scan every namespace (skips the namespace picker)")
+	f.BoolVar(&opts.NoAnim, "no-anim", false, "don't animate the banner on the dashboard (e.g. over slow SSH)")
 
 	if err := cmd.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, "freya:", err)

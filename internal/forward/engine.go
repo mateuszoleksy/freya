@@ -22,6 +22,7 @@ import (
 	"k8s.io/client-go/transport/spdy"
 
 	"github.com/mateuszoleksy/freya/internal/kube"
+	"github.com/mateuszoleksy/freya/internal/ports"
 )
 
 // Status is a tunnel's lifecycle state.
@@ -32,10 +33,11 @@ const (
 	Active
 	Reconnecting
 	Stopped
+	Failed // gave up: retrying cannot help (e.g. the local port is taken)
 )
 
 func (s Status) String() string {
-	return [...]string{"connecting", "active", "reconnecting", "stopped"}[s]
+	return [...]string{"connecting", "active", "reconnecting", "stopped", "failed"}[s]
 }
 
 // Tunnel is one requested forward: localhost:Local -> Target.
@@ -96,7 +98,10 @@ func (e *Engine) Stop() {
 	}
 }
 
-var errPodGone = errors.New("pod went away")
+var (
+	errPodGone  = errors.New("pod went away")
+	errPortBusy = errors.New("local port in use")
+)
 
 const (
 	minBackoff = time.Second
@@ -110,7 +115,12 @@ func (e *Engine) run(t Tunnel) {
 	for e.ctx.Err() == nil {
 		e.emit(Event{ID: t.ID, Status: status, Reconnects: reconnects})
 
-		pod, podPort, err := e.client.ResolvePod(e.ctx, t.Target)
+		var pod string
+		var podPort int32
+		err := checkLocal(t.Local)
+		if err == nil {
+			pod, podPort, err = e.client.ResolvePod(e.ctx, t.Target)
+		}
 		if err == nil {
 			err = e.forwardOnce(t, pod, podPort, func() {
 				backoff = minBackoff
@@ -120,6 +130,12 @@ func (e *Engine) run(t Tunnel) {
 		}
 		if e.ctx.Err() != nil {
 			break
+		}
+		if errors.Is(err, errPortBusy) {
+			msg := fmt.Sprintf("localhost:%d is in use by another process", t.Local)
+			e.emit(Event{ID: t.ID, Status: Failed, Reconnects: reconnects, Err: msg})
+			e.emit(Event{ID: t.ID, Log: t.Target.Service + ": " + msg + ", giving up"})
+			return
 		}
 		if err == nil {
 			err = errors.New("tunnel closed")
@@ -173,10 +189,21 @@ func (e *Engine) forwardOnce(t Tunnel, pod string, podPort int32, onReady func()
 	}()
 
 	err = pf.ForwardPorts()
+	if err != nil && strings.Contains(err.Error(), "unable to listen on any of the requested ports") {
+		return fmt.Errorf("%w: %v", errPortBusy, err)
+	}
 	if cause := context.Cause(ctx); errors.Is(cause, errPodGone) {
 		return fmt.Errorf("pod %s went away", pod)
 	}
 	return err
+}
+
+// checkLocal fails with errPortBusy when the local port cannot be bound.
+func checkLocal(port int) error {
+	if !ports.IsFree(port) {
+		return errPortBusy
+	}
+	return nil
 }
 
 // dialer prefers the WebSocket tunnel (the default since Kubernetes 1.31)

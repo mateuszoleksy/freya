@@ -22,12 +22,19 @@ func (m Model) dashboardView() string {
 	for _, r := range m.rows {
 		counts[r.ev.Status]++
 	}
-	summary := sAccent.Render(fmt.Sprintf("● %d active", counts[forward.Active]))
+	activeStyle := sAccent
+	if counts[forward.Active] == 0 {
+		activeStyle = sDim
+	}
+	summary := activeStyle.Render(fmt.Sprintf("● %d active", counts[forward.Active]))
 	if n := counts[forward.Connecting]; n > 0 {
 		summary += sDim.Render("  ·  ") + sWarn.Render(fmt.Sprintf("◌ %d connecting", n))
 	}
 	if n := counts[forward.Reconnecting]; n > 0 {
 		summary += sDim.Render("  ·  ") + sWarn.Render(fmt.Sprintf("↻ %d reconnecting", n))
+	}
+	if n := counts[forward.Failed]; n > 0 {
+		summary += sDim.Render("  ·  ") + sErr.Render(fmt.Sprintf("✗ %d failed", n))
 	}
 	summary += sDim.Render(fmt.Sprintf("  ·  %d total", len(m.rows)))
 
@@ -39,8 +46,8 @@ func (m Model) dashboardView() string {
 	svcW, podW = min(svcW, 48), min(max(podW, 3), 44)
 
 	var b strings.Builder
-	b.WriteString("  " + summary + "\n\n")
-	b.WriteString(sDim.Render(fmt.Sprintf("    %-*s   %-*s   %-*s  %s", localW, "LOCAL", svcW, "SERVICE", podW, "POD", "↻")) + "\n")
+	b.WriteString(fit("  "+summary, m.w) + "\n\n")
+	b.WriteString(fit(sDim.Render(fmt.Sprintf("    %-*s   %-*s   %-*s  %s", localW, "LOCAL", svcW, "SERVICE", podW, "POD", "↻")), m.w) + "\n")
 
 	end := min(m.dashTop+m.dashRows(), len(m.rows))
 	for _, r := range m.rows[m.dashTop:end] {
@@ -48,10 +55,11 @@ func (m Model) dashboardView() string {
 		local := "localhost:" + strconv.Itoa(r.t.Local)
 		line := fmt.Sprintf("%-*s → %-*s   %-*s  %s", localW, local,
 			svcW, trunc(svcLabel(r.t), svcW), podW, trunc(podLabel(r.ev), podW), reconnects(r.ev.Reconnects))
-		if r.ev.Status == forward.Reconnecting && r.ev.Err != "" {
-			line += "  " + sErr.Render(trunc(r.ev.Err, max(m.w-len(line)-8, 10)))
+		row := "  " + style.Render(icon) + " " + colorize(r.ev.Status, line)
+		if (r.ev.Status == forward.Reconnecting || r.ev.Status == forward.Failed) && r.ev.Err != "" {
+			row += "  " + sErr.Render(r.ev.Err)
 		}
-		b.WriteString("  " + style.Render(icon) + " " + colorize(r.ev.Status, line) + "\n")
+		b.WriteString(fit(row, m.w) + "\n")
 	}
 	if len(m.rows) > m.dashRows() {
 		b.WriteString(sDim.Render(fmt.Sprintf("  %d–%d of %d", m.dashTop+1, end, len(m.rows))) + "\n")
@@ -60,7 +68,7 @@ func (m Model) dashboardView() string {
 	b.WriteString("\n" + sDim.Render("  ── log ") + sDim.Render(strings.Repeat("─", max(m.w-10, 0))) + "\n")
 	start := max(len(m.logs)-m.logLines(), 0)
 	for _, l := range m.logs[start:] {
-		b.WriteString("  " + l + "\n")
+		b.WriteString(fit("  "+l, m.w) + "\n")
 	}
 	return b.String()
 }
@@ -73,14 +81,19 @@ func statusIcon(s forward.Status) (string, interface{ Render(...string) string }
 		return "◌", sWarn
 	case forward.Reconnecting:
 		return "↻", sWarn
+	case forward.Failed:
+		return "✗", sErr
 	default:
 		return "○", sDim
 	}
 }
 
 func colorize(s forward.Status, line string) string {
-	if s == forward.Active {
+	switch s {
+	case forward.Active:
 		return sSelected.Render(line)
+	case forward.Failed:
+		return sErr.Render(line)
 	}
 	return sDim.Render(line)
 }

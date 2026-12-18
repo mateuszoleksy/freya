@@ -19,6 +19,10 @@ type Target struct {
 	ServicePort int32
 	TargetPort  intstr.IntOrString
 	Selector    map[string]string
+
+	// Pods behind the selector at scan time: Ready of Running are ready to
+	// serve. Running is -1 when pods could not be listed.
+	Ready, Running int
 }
 
 // Key identifies the target uniquely within a cluster.
@@ -34,17 +38,29 @@ type ScanResult struct {
 
 // Scan lists services in the given namespaces (an empty slice means all
 // namespaces) and returns one Target per TCP port of each service that
-// routes to pods through a selector.
+// routes to pods through a selector. A namespace that cannot be listed is
+// reported in Skipped; Scan only fails when no namespace could be listed.
 func (c *Client) Scan(ctx context.Context, namespaces []string) (ScanResult, error) {
 	if len(namespaces) == 0 {
 		namespaces = []string{metav1.NamespaceAll}
 	}
 	var res ScanResult
+	var firstErr error
+	listed := 0
 	for _, ns := range namespaces {
 		list, err := c.Set.CoreV1().Services(ns).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			return res, fmt.Errorf("listing services in %q: %w", ns, err)
+			if ctx.Err() != nil {
+				return res, fmt.Errorf("listing services in %q: %w", ns, err)
+			}
+			if firstErr == nil {
+				firstErr = fmt.Errorf("listing services in %q: %w", ns, err)
+			}
+			res.Skipped = append(res.Skipped, fmt.Sprintf("namespace %s: %v", ns, err))
+			continue
 		}
+		listed++
+		pods, podsErr := c.Set.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
 		for _, svc := range list.Items {
 			name := svc.Namespace + "/" + svc.Name
 			switch {
@@ -54,6 +70,10 @@ func (c *Client) Scan(ctx context.Context, namespaces []string) (ScanResult, err
 			case len(svc.Spec.Selector) == 0:
 				res.Skipped = append(res.Skipped, name+": no pod selector")
 				continue
+			}
+			ready, running := -1, -1
+			if podsErr == nil {
+				ready, running = countPods(pods.Items, svc.Namespace, svc.Spec.Selector)
 			}
 			for _, p := range svc.Spec.Ports {
 				if p.Protocol != "" && p.Protocol != corev1.ProtocolTCP {
@@ -68,9 +88,14 @@ func (c *Client) Scan(ctx context.Context, namespaces []string) (ScanResult, err
 					ServicePort: p.Port,
 					TargetPort:  p.TargetPort,
 					Selector:    svc.Spec.Selector,
+					Ready:       ready,
+					Running:     running,
 				})
 			}
 		}
+	}
+	if listed == 0 && firstErr != nil {
+		return res, firstErr
 	}
 	sort.SliceStable(res.Targets, func(i, j int) bool {
 		a, b := res.Targets[i], res.Targets[j]
@@ -83,6 +108,23 @@ func (c *Client) Scan(ctx context.Context, namespaces []string) (ScanResult, err
 		return a.ServicePort < b.ServicePort
 	})
 	return res, nil
+}
+
+// countPods counts the usable (running) pods in namespace ns matching the
+// selector, and how many of those are ready.
+func countPods(pods []corev1.Pod, ns string, selector map[string]string) (ready, running int) {
+	sel := labels.SelectorFromSet(selector)
+	for i := range pods {
+		p := &pods[i]
+		if p.Namespace != ns || !PodUsable(p) || !sel.Matches(labels.Set(p.Labels)) {
+			continue
+		}
+		running++
+		if podReady(p) {
+			ready++
+		}
+	}
+	return ready, running
 }
 
 // ResolvePod picks a pod behind the target's selector (ready pods first,

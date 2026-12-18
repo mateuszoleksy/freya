@@ -3,8 +3,8 @@ package ui
 import (
 	"strings"
 
-	tea "charm.land/bubbletea/v2"
 	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
 )
 
 // checklist is a scrollable, filterable list of checkable rows. In single
@@ -18,6 +18,7 @@ type checklist struct {
 	cursor  int   // position within visible
 	offset  int   // first visible row on screen
 	height  int
+	width   int // terminal width; rows are cut to fit (0: no limit)
 
 	filter    textinput.Model
 	filtering bool
@@ -59,7 +60,7 @@ func (c *checklist) scroll() {
 	c.offset = clamp(c.offset, 0, max(len(c.visible)-h, 0))
 }
 
-func (c *checklist) setHeight(h int) { c.height = max(h, 1); c.scroll() }
+func (c *checklist) setSize(w, h int) { c.width, c.height = w, max(h, 1); c.scroll() }
 
 // current returns the row index under the cursor, or -1.
 func (c *checklist) current() int {
@@ -175,7 +176,7 @@ func (c *checklist) view(row func(i int) string) string {
 		case !c.single && !c.checked[i]:
 			text = sDim.Render(text)
 		}
-		b.WriteString(pointer + box + text + "\n")
+		b.WriteString(fit(pointer+box+text, c.width) + "\n")
 	}
 	// scroll hint
 	if len(c.visible) > c.height {

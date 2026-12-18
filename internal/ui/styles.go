@@ -45,31 +45,33 @@ const (
 	tagline = "port-forward the whole realm"
 )
 
-// emblem is a compass rose: traffic flowing out in every direction.
-// Each line is padded to the same width so the letters line up.
-var emblem = []string{
-	"   ╱╲       ",
-	"  ╱ │╲      ",
-	" ◀──┼─▶     ",
-	"  ╲ │╱      ",
-	"   ╲╱       ",
-	"            ",
-}
+// emblemGap separates the bridge from the letters.
+const emblemGap = "   "
 
-func banner() string {
+// banner draws the Bifröst emblem (see bifrost.go) beside the FREYA letters.
+func banner(emblem []string) string {
 	var b strings.Builder
 	for row := range 6 {
 		var line strings.Builder
 		for _, l := range letters {
 			line.WriteString(l[row])
 		}
-		b.WriteString(sTitle.Render(emblem[row]))
+		b.WriteString(emblem[row] + emblemGap)
 		b.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color(gradient[row])).Render(line.String()))
 		b.WriteByte('\n')
 	}
-	b.WriteString(sDim.Render(strings.Repeat(" ", len([]rune(emblem[0]))) + rune_ + "  " + tagline))
+	b.WriteString(sDim.Render(strings.Repeat(" ", bridgeW+len(emblemGap)) + rune_ + "  " + tagline))
 	return b.String()
 }
+
+// bannerWidth is how many columns banner() needs.
+var bannerWidth = func() int {
+	w := bridgeW + len(emblemGap)
+	for _, l := range letters {
+		w += len([]rune(l[0]))
+	}
+	return w
+}()
 
 func compactBanner() string {
 	return sTitle.Render(rune_+" FREYA") + sDim.Render("  "+tagline)

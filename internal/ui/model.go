@@ -13,6 +13,7 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/mateuszoleksy/freya/internal/forward"
 	"github.com/mateuszoleksy/freya/internal/kube"
@@ -25,6 +26,7 @@ type Options struct {
 	Context        string   // skip the context picker when set
 	Namespaces     []string // skip the namespace picker when set
 	AllNamespaces  bool     // scan every namespace, skip the picker
+	NoAnim         bool     // keep the banner still on the dashboard
 	Contexts       []string
 	CurrentContext string
 }
@@ -57,7 +59,15 @@ type (
 		err error
 	}
 	stoppedMsg struct{}
+	frameMsg   struct{}
 )
+
+// frameEvery paces the dashboard banner animation.
+const frameEvery = 110 * time.Millisecond
+
+func nextFrame() tea.Cmd {
+	return tea.Tick(frameEvery, func(time.Time) tea.Msg { return frameMsg{} })
+}
 
 type tunnelRow struct {
 	t  forward.Tunnel
@@ -94,6 +104,7 @@ type Model struct {
 	logs     []string
 	dashTop  int
 	stopping bool
+	frame    int
 }
 
 func New(opts Options) Model {
@@ -209,9 +220,26 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			return m.fail(msg.err)
 		}
+		// Carry choices over a rescan: unchecked rows stay unchecked and
+		// pinned ports stay pinned. Newly found services start checked.
+		wasChecked, wasPinned := map[string]bool{}, map[string]int{}
+		for i, t := range m.targets {
+			wasChecked[t.Key()] = m.tList.checked[i]
+			if p, ok := m.pinned[i]; ok {
+				wasPinned[t.Key()] = p
+			}
+		}
 		m.targets, m.skipped = msg.res.Targets, msg.res.Skipped
 		m.pinned, m.locals = map[int]int{}, map[int]int{}
 		m.tList = newChecklist(m.targetLabels(), true, false)
+		for i, t := range m.targets {
+			if on, ok := wasChecked[t.Key()]; ok {
+				m.tList.checked[i] = on
+			}
+			if p, ok := wasPinned[t.Key()]; ok {
+				m.pinned[i] = p
+			}
+		}
 		m.state = stTargets
 		m.layout()
 		m.recomputeLocals()
@@ -226,6 +254,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case stoppedMsg:
 		return m, tea.Quit
+
+	case frameMsg:
+		m.frame++
+		return m, nextFrame()
 
 	case tea.KeyPressMsg:
 		return m.key(msg)
@@ -347,6 +379,10 @@ func (m Model) editKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
+		if !ports.IsFree(p) {
+			m.flash = fmt.Sprintf("port %d is already in use on this machine", p)
+			return m, nil
+		}
 		if p < 1024 {
 			m.flash = fmt.Sprintf("note: binding port %d usually needs root", p)
 		}
@@ -426,7 +462,10 @@ func (m Model) startForwarding() (tea.Model, tea.Cmd) {
 	m.engine.Start(tunnels)
 	m.state = stDashboard
 	m.layout()
-	return m, waitEvent(m.engine.Events())
+	if m.opts.NoAnim {
+		return m, waitEvent(m.engine.Events())
+	}
+	return m, tea.Batch(waitEvent(m.engine.Events()), nextFrame())
 }
 
 func (m *Model) applyEvent(ev forward.Event) {
@@ -489,7 +528,33 @@ func (m Model) targetLabels() []string {
 
 // ---- layout & view ------------------------------------------------------------
 
-func (m Model) bigBanner() bool { return m.h >= 30 && m.w >= 60 }
+func (m Model) bigBanner() bool { return m.h >= 30 && m.w >= bannerWidth+2 }
+
+// emblem is the bridge as it should look right now: on the dashboard it
+// reflects tunnel health and carries one pulse per active tunnel.
+func (m Model) emblem() []string {
+	if m.state != stDashboard {
+		return bridge(bridgeLit, 0, 0)
+	}
+	active, retrying := 0, 0
+	for _, r := range m.rows {
+		switch r.ev.Status {
+		case forward.Active:
+			active++
+		case forward.Connecting, forward.Reconnecting:
+			retrying++
+		}
+	}
+	switch {
+	case m.stopping || (active == 0 && retrying == 0):
+		return bridge(bridgeIdle, 0, 0)
+	case active == 0:
+		return bridge(bridgeWarn, 0, 0)
+	case m.opts.NoAnim:
+		return bridge(bridgeLit, 0, 0)
+	}
+	return bridge(bridgeLit, active, m.frame)
+}
 
 func (m Model) headerHeight() int {
 	if m.bigBanner() {
@@ -502,9 +567,9 @@ func (m Model) headerHeight() int {
 func (m *Model) layout() {
 	// header + subtitle(2) + filter(1) + scroll hint(1) + footer(3)
 	h := m.h - m.headerHeight() - 7
-	m.ctxList.setHeight(h)
-	m.nsList.setHeight(h)
-	m.tList.setHeight(h)
+	m.ctxList.setSize(m.w, h)
+	m.nsList.setSize(m.w, h)
+	m.tList.setSize(m.w, h)
 }
 
 func (m Model) View() tea.View {
@@ -528,7 +593,7 @@ func (m Model) View() tea.View {
 
 	var b strings.Builder
 	if m.bigBanner() {
-		b.WriteString(banner())
+		b.WriteString(banner(m.emblem()))
 	} else {
 		b.WriteString(compactBanner())
 	}
@@ -592,6 +657,9 @@ func (m Model) targetsView() string {
 	if len(m.skipped) > 0 {
 		sub += fmt.Sprintf(" · %d skipped", len(m.skipped))
 	}
+	if n := m.notReady(); n > 0 {
+		sub += fmt.Sprintf(" · %d with no ready pods", n)
+	}
 	nsW, svcW, portW := 0, 0, 0
 	for _, t := range m.targets {
 		nsW = max(nsW, len(t.Namespace))
@@ -610,8 +678,8 @@ func (m Model) targetsView() string {
 					local += " ✎"
 				}
 			}
-			return fmt.Sprintf("%-*s  %-*s  %-*s  → %s",
-				nsW, trunc(t.Namespace, nsW), svcW, trunc(t.Service, svcW), portW, portLabel(t), local)
+			return fmt.Sprintf("%-*s  %-*s  %-*s  %s  → %s",
+				nsW, trunc(t.Namespace, nsW), svcW, trunc(t.Service, svcW), portW, portLabel(t), readiness(t), local)
 		})
 	if m.editing {
 		out += "\n  " + sAccent.Render("local port for "+m.targets[m.editIdx].Service+": ") + m.edit.View() + "\n"
@@ -629,7 +697,7 @@ func (m Model) filterLine(c *checklist) string {
 }
 
 func (m Model) errorView() string {
-	return sBox.BorderForeground(red).Render(sErr.Render("✗ ") + m.err.Error()) + "\n"
+	return sBox.BorderForeground(red).Render(sErr.Render("✗ ")+m.err.Error()) + "\n"
 }
 
 func (m Model) flashView() string {
@@ -665,7 +733,32 @@ func (m Model) help() string {
 	for i, p := range keys {
 		parts[i] = sKey.Render(p.k) + " " + sDim.Render(p.v)
 	}
-	return "  " + strings.Join(parts, sDim.Render(" · "))
+	return fit("  "+strings.Join(parts, sDim.Render(" · ")), m.w)
+}
+
+// notReady counts targets whose service has no ready pod.
+func (m Model) notReady() int {
+	n := 0
+	for _, t := range m.targets {
+		if t.Running >= 0 && t.Ready == 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// readiness renders a fixed-width "ready/running" pod count for a target.
+func readiness(t kube.Target) string {
+	const w = 7
+	switch {
+	case t.Running < 0:
+		return sDim.Render(fmt.Sprintf("%-*s", w, "?"))
+	case t.Running == 0:
+		return sErr.Render(fmt.Sprintf("%-*s", w, "no pods"))
+	case t.Ready == 0:
+		return sWarn.Render(fmt.Sprintf("%-*s", w, fmt.Sprintf("0/%d", t.Running)))
+	}
+	return sMid.Render(fmt.Sprintf("%-*s", w, fmt.Sprintf("%d/%d", t.Ready, t.Running)))
 }
 
 func portLabel(t kube.Target) string {
@@ -681,6 +774,15 @@ func trunc(s string, n int) string {
 		return s
 	}
 	return string(r[:max(n-1, 0)]) + "…"
+}
+
+// fit cuts a styled line to the terminal width so it never wraps (a wrapped
+// line would push the help footer off the screen). w <= 0 means no limit.
+func fit(s string, w int) string {
+	if w <= 0 || ansi.StringWidth(s) <= w {
+		return s
+	}
+	return ansi.Truncate(s, w, "…")
 }
 
 func clamp(v, lo, hi int) int { return max(lo, min(v, hi)) }
